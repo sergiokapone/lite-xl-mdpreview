@@ -329,8 +329,16 @@ end
 
 local function split_row(line)
   local cells = {}
+  -- protect "|" inside `code`, $math$ and escaped "\|" so that it does not split the cell
+  line = line:gsub("`[^`]*`", function(m) return (m:gsub("\\|", "|"):gsub("|", "\1")) end)
+  line = line:gsub("%$[^%$%s][^%$]-%$", function(m)
+    if not m:sub(-2, -2):match("%s") then return (m:gsub("|", "\1")) end
+  end)
+  line = line:gsub("\\|", "\1")
   line = line:gsub("^%s*|", ""):gsub("|%s*$", "")
-  for cell in (line .. "|"):gmatch("(.-)|") do cells[#cells + 1] = cell:match("^%s*(.-)%s*$") end
+  for cell in (line .. "|"):gmatch("(.-)|") do
+    cells[#cells + 1] = (cell:match("^%s*(.-)%s*$"):gsub("\1", "|"))
+  end
   return cells
 end
 
@@ -421,11 +429,14 @@ local function parse_blocks(text)
       blocks[#blocks + 1] = { t = "li", level = math.floor(#indent:gsub("\t", "  ") / 2), marker = marker, text = txt }
     elseif l:match("^%s*|") and lines[i + 1] and lines[i + 1]:match("^%s*|?[%s%-:|]+$") and lines[i + 1]:find("%-") then
       flush()
-      local rows = { split_row(l) }
+      local rows, aligns = { split_row(l) }, {}
+      for c, d in ipairs(split_row(lines[i + 1])) do
+        if d:match(":$") then aligns[c] = d:match("^:") and "center" or "right" end
+      end
       i = i + 2
       while i <= #lines and lines[i]:match("^%s*|") do rows[#rows + 1] = split_row(lines[i]) i = i + 1 end
       i = i - 1
-      blocks[#blocks + 1] = { t = "table", rows = rows }
+      blocks[#blocks + 1] = { t = "table", rows = rows, aligns = aligns }
     else
       para[#para + 1] = l:match("^%s*(.-)%s*$")
     end
@@ -488,11 +499,20 @@ function PreviewView:layout()
   local blocks = parse_blocks(self.doc:get_text(1, 1, math.huge, math.huge))
 
   -- word-wrapped rich text; returns the new y
-  local function flow(spans, x0, xmax, y0, scale, color, force_bold)
+  local function flow(spans, x0, xmax, y0, scale, color, force_bold, align)
     local x, line, lh = x0, {}, 0
     local top_extra, bot_extra = 0, 0
     local function flush_line()
+      local shift = 0
+      if align then
+        local used = 0
+        for _, it in ipairs(line) do
+          if it.text:find("%S") then used = it.x + it.w - x0 end
+        end
+        shift = math.max(0, xmax - x0 - used) * (align == "center" and 0.5 or 1)
+      end
       for _, it in ipairs(line) do
+        it.x = it.x + shift
         local bottom = y0 + top_extra + lh
         if it.script == "sup" then it.y = bottom - it.h - 0.35 * it.nh
         elseif it.script == "sub" then it.y = bottom - it.h + 0.2 * it.nh
@@ -507,7 +527,7 @@ function PreviewView:layout()
       local fh = font:get_height()
       local nh = sp.script and self:font("ui", false, false, scale):get_height() or fh
       local col = sp.math and math_color or (sp.link and link_color or color)
-      local function put(word)
+      local function place(word)
         local w = font:get_width(word)
         if x + w > xmax and x > x0 and not word:match("^%s+$") then
           flush_line()
@@ -520,6 +540,20 @@ function PreviewView:layout()
           if sp.script == "sup" then top_extra = math.max(top_extra, 0.1 * nh)
           elseif sp.script == "sub" then bot_extra = math.max(bot_extra, 0.2 * nh) end
         end
+      end
+      -- a word wider than the whole line is split between characters
+      local function put(word)
+        if font:get_width(word) <= xmax - x0 then return place(word) end
+        local chunk = ""
+        for ch in word:gmatch(utf8.charpattern) do
+          if chunk ~= "" and font:get_width(chunk .. ch) > xmax - x0 then
+            place(chunk)
+            chunk = ch
+          else
+            chunk = chunk .. ch
+          end
+        end
+        place(chunk)
       end
       for word, space in (sp.text .. " "):sub(1, -2):gmatch("(%S*)(%s*)") do
         if word ~= "" then put(word) end
@@ -569,37 +603,97 @@ function PreviewView:layout()
     elseif b.t == "code" then
       local font = self:font("code", false, false, 1)
       local fh = font:get_height()
-      local h = #b.lines * fh + 12 * SCALE
+      local maxcw = colw - 16 * SCALE
+      local rows = {} -- visual lines: { text, extra x offset }
+      for _, l in ipairs(b.lines) do
+        local rest = l:gsub("\t", "    ")
+        -- continuation lines keep the indentation of the source line plus two spaces
+        local indent = math.min(font:get_width(rest:match("^ *") .. "  "), maxcw / 2)
+        local off = 0
+        while font:get_width(rest) > maxcw - off do
+          local cut, space, w = 0, nil, 0
+          for pos, ch in rest:gmatch("()(" .. utf8.charpattern .. ")") do
+            w = w + font:get_width(ch)
+            if w > maxcw - off and cut > 0 then break end
+            cut = pos + #ch - 1
+            if ch == " " and rest:sub(1, pos - 1):find("%S") then space = cut end
+          end
+          if cut >= #rest then break end
+          cut = space or cut -- break after a space if there is one
+          rows[#rows + 1] = { rest:sub(1, cut), off }
+          rest, off = rest:sub(cut + 1), indent
+        end
+        rows[#rows + 1] = { rest, off }
+      end
+      local h = #rows * fh + 12 * SCALE
       items[#items + 1] = { rect = true, x = left, y = y, w = colw, h = h, color = style.line_highlight }
-      for k, l in ipairs(b.lines) do
-        items[#items + 1] = { text = l:gsub("\t", "    "), font = font, color = style.syntax["string"] or text_color,
-                              x = left + 8 * SCALE, y = y + 6 * SCALE + (k - 1) * fh, w = 0, h = fh }
+      for k, row in ipairs(rows) do
+        items[#items + 1] = { text = row[1], font = font, color = style.syntax["string"] or text_color,
+                              x = left + 8 * SCALE + row[2], y = y + 6 * SCALE + (k - 1) * fh, w = 0, h = fh }
       end
       y = y + h + base_h * 0.6
     elseif b.t == "hr" then
       items[#items + 1] = { rect = true, x = left, y = y + base_h * 0.4, w = colw, h = 2, color = style.dim }
       y = y + base_h
     elseif b.t == "table" then
-      local widths = {}
-      for _, r in ipairs(b.rows) do
-        for c, cell in ipairs(r) do widths[c] = math.max(widths[c] or 0, utf8.len(plain(cell)) or #cell) end
-      end
-      local font = self:font("code", false, false, 1)
-      local bfont = self:font("code", true, false, 1)
-      local fh = font:get_height()
-      local h = #b.rows * fh + 12 * SCALE
-      items[#items + 1] = { rect = true, x = left, y = y, w = colw, h = h, color = style.line_highlight }
+      local ncol = 0
+      for _, r in ipairs(b.rows) do ncol = math.max(ncol, #r) end
+      local cpx, cpy = 10 * SCALE, 5 * SCALE -- cell padding
+      local line_h = math.max(1, math.floor(SCALE))
+      local avail = math.max(ncol, colw - ncol * 2 * cpx)
+
+      -- natural width (no wrapping) and minimal width (longest word) of every column
+      local nat, min, cells = {}, {}, {}
+      for c = 1, ncol do nat[c], min[c] = 1, 1 end
       for ri, r in ipairs(b.rows) do
-        local parts = {}
-        for c = 1, #widths do
-          local t = plain(r[c] or "")
-          parts[#parts + 1] = t .. string.rep(" ", widths[c] - (utf8.len(t) or #t))
+        cells[ri] = {}
+        for c = 1, ncol do
+          local spans = parse_inline(r[c] or "")
+          cells[ri][c] = spans
+          local total = 0
+          for _, sp in ipairs(spans) do
+            local f = self:font(sp.code and "code" or "ui", sp.bold or ri == 1, sp.italic, sp.script and 0.7 or 1)
+            total = total + f:get_width(sp.text)
+            for word in sp.text:gmatch("%S+") do min[c] = math.max(min[c], f:get_width(word)) end
+          end
+          nat[c] = math.max(nat[c], math.ceil(total) + 1)
         end
-        items[#items + 1] = { text = "| " .. table.concat(parts, " | ") .. " |", font = ri == 1 and bfont or font,
-                              color = ri == 1 and style.accent or text_color,
-                              x = left + 8 * SCALE, y = y + 6 * SCALE + (ri - 1) * fh, w = 0, h = fh }
       end
-      y = y + h + base_h * 0.6
+
+      -- distribute the width the way browsers do
+      local sum_nat, sum_min = 0, 0
+      for c = 1, ncol do
+        min[c] = math.min(math.ceil(min[c]) + 1, nat[c], math.max(avail / ncol, 8 * base_h))
+        sum_nat, sum_min = sum_nat + nat[c], sum_min + min[c]
+      end
+      local widths, tw = {}, 0
+      for c = 1, ncol do
+        if sum_nat <= avail then widths[c] = nat[c]
+        elseif sum_min >= avail then widths[c] = min[c] * avail / sum_min
+        else widths[c] = min[c] + (nat[c] - min[c]) * (avail - sum_min) / (sum_nat - sum_min) end
+        tw = tw + widths[c] + 2 * cpx
+      end
+
+      for ri, r in ipairs(cells) do
+        local bg
+        if ri == 1 then -- inserted before the text so that it is drawn underneath
+          bg = { rect = true, x = left, y = y, w = tw, h = 0, color = style.line_highlight }
+          items[#items + 1] = bg
+        end
+        local x, row_bottom = left, y + cpy + base_h
+        for c = 1, ncol do
+          local yy = flow(r[c], x + cpx, x + cpx + widths[c], y + cpy, 1, text_color, ri == 1, b.aligns[c])
+          row_bottom = math.max(row_bottom, yy)
+          x = x + widths[c] + 2 * cpx
+        end
+        local row_h = row_bottom + cpy - y
+        if bg then bg.h = row_h end
+        y = y + row_h
+        items[#items + 1] = { rect = true, x = left, y = y, w = tw, h = ri == 1 and 2 * line_h or line_h,
+                              color = style.dim }
+        y = y + (ri == 1 and 2 * line_h or line_h)
+      end
+      y = y + base_h * 0.6
     end
   end
   self.items, self.content_h = items, y
@@ -632,9 +726,13 @@ function PreviewView:on_mouse_moved(x, y, ...)
   self.cursor = link_at(self, x, y) and "hand" or "arrow"
 end
 
+local SAFE_EXT = {}
+for e in ("png jpg jpeg gif bmp webp svg ico pdf html htm csv tsv json xml yml yaml toml ini log"):gmatch("%S+") do SAFE_EXT[e] = true end
+
 local function open_external(target)
   local cmd
-  if PLATFORM == "Windows" then cmd = { "cmd", "/c", "start", "", target }
+  -- never go through cmd.exe: its metacharacters (&, |, ^ ...) in a link would run commands
+  if PLATFORM == "Windows" then cmd = { "rundll32.exe", "url.dll,FileProtocolHandler", target }
   elseif PLATFORM == "Mac OS X" then cmd = { "open", target }
   else cmd = { "xdg-open", target } end
   pcall(process.start, cmd)
@@ -645,17 +743,23 @@ function PreviewView:on_mouse_pressed(button, x, y, clicks)
   if button ~= "left" then return end
   local link = link_at(self, x, y)
   if not link then return end
-  if link:match("^%a[%w+.-]*://") or link:match("^mailto:") then
-    open_external(link)
+  local scheme = link:match("^(%a[%w+.-]*):")
+  if scheme and #scheme > 1 then
+    -- only web and mail links; file:, ms-*:, javascript: and other handlers are ignored
+    scheme = scheme:lower()
+    if scheme == "http" or scheme == "https" or scheme == "mailto" then open_external(link) end
   elseif link:sub(1, 1) ~= "#" then
     local dir = self.doc.abs_filename and self.doc.abs_filename:match("^(.*)[/\\][^/\\]*$")
     local path = link:gsub("#.*$", ""):gsub("%%20", " ")
+    if path:match("^[/\\][/\\]") then return true end -- UNC / network paths are never opened
     if not path:match("^%a:") and not path:match("^[/\\]") and dir then path = dir .. PATHSEP .. path end
     local ext = path:lower():match("%.(%w+)$")
     if ext == "md" or ext == "markdown" or ext == "txt" or ext == "lua" then
       core.try(function() core.root_view:open_doc(core.open_doc(path)) end)
-    else
+    elseif ext and SAFE_EXT[ext] then
       open_external(path)
+    else
+      core.log("markdown: not opening a link to this file type: %s", path)
     end
   end
   return true
